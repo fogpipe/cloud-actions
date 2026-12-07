@@ -16,8 +16,14 @@ inputs:
     description: "Directory to deploy, relative to the workspace."
     required: true
   project:
-    description: "Project the website belongs to."
+    description: "The project the website belongs to: its name, `<org>/<project>`, or its id."
     required: true
+  org:
+    description: >-
+      The organization a bare project name is looked up in. Left out, it is the
+      organization the API key belongs to.
+    required: false
+    default: ""
   keep:
     description: "How many recent versions to keep for rollback; older ones are pruned after the deploy."
     required: false
@@ -37,6 +43,7 @@ runs:
         NAME: ${{ inputs.name }}
         DIR: ${{ inputs.dir }}
         PROJECT: ${{ inputs.project }}
+        ORG: ${{ inputs.org }}
         KEEP: ${{ inputs.keep }}
         CACHE_CONTROL: ${{ inputs.cache-control }}
       run: |
@@ -53,7 +60,11 @@ runs:
           echo "::error::${DIR} is not a directory." >&2
           exit 1
         fi
-        args=(--project "${PROJECT}" website deploy "${NAME}" "${DIR}" --keep "${KEEP}")
+        args=(--project "${PROJECT}")
+        if [ -n "${ORG}" ]; then
+          args+=(--org "${ORG}")
+        fi
+        args+=(website deploy "${NAME}" "${DIR}" --keep "${KEEP}")
         while IFS= read -r rule || [ -n "${rule}" ]; do
           case "${rule}" in ''|'#'*) continue ;; esac
           args+=(--cache-control "${rule}")

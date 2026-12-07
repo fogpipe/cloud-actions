@@ -7,8 +7,14 @@ description: >-
 # Run fogpipe/cloud-actions/auth first (it exports FPCLOUD_API_KEY).
 inputs:
   project:
-    description: "Project name."
+    description: "The project: its name, `<org>/<project>`, or its id."
     required: true
+  org:
+    description: >-
+      The organization a bare project name is looked up in. Left out, it is the
+      organization the API key belongs to.
+    required: false
+    default: ""
   app:
     description: "App name."
     required: true
@@ -55,6 +61,7 @@ runs:
       env:
         FPCLOUD_API_URL: ${{ inputs.api-url }}
         PROJECT: ${{ inputs.project }}
+        ORG: ${{ inputs.org }}
         APP: ${{ inputs.app }}
         IMAGE: ${{ inputs.image }}
         PORT: ${{ inputs.port }}
@@ -69,16 +76,53 @@ runs:
         fi
         base="${FPCLOUD_API_URL%/}"
         auth=(-H "Authorization: Bearer ${FPCLOUD_API_KEY}" -H "Content-Type: application/json")
-        apps="$(curl -sS "${auth[@]}" "${base}/api/v1/projects/${PROJECT}/apps")"
+        # api METHOD PATH [BODY] prints the response body, and fails the step
+        # with the API's own error on any answer outside 2xx, so a refusal is
+        # never read as an empty list.
+        api() {
+          local out code body=()
+          out="$(mktemp)"
+          if [ $# -gt 2 ]; then body=(-d "$3"); fi
+          code="$(curl -sS -o "${out}" -w '%{http_code}' "${auth[@]}" -X "$1" "${base}$2" "${body[@]}")"
+          if [ "${code}" -lt 200 ] || [ "${code}" -ge 300 ]; then
+            echo "::error::$1 $2 answered HTTP ${code}: $(jq -r '.error // .message // .' "${out}" 2>/dev/null || cat "${out}")" >&2
+            return 1
+          fi
+          cat "${out}"
+        }
+        # A project is addressed by its id. A name is looked up in one
+        # organization: the one `<org>/<name>` names, else the org input, else
+        # the organization the key belongs to.
+        project_id() {
+          local ref="$1" org="$2" name="$1"
+          if [[ "${ref}" =~ ^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$ ]]; then
+            printf '%s' "${ref}"
+            return
+          fi
+          if [[ "${ref}" == */* ]]; then
+            org="${ref%%/*}"
+            name="${ref#*/}"
+          fi
+          if [ -z "${org}" ]; then
+            org="$(api GET /api/v1/auth/me | jq -r '.organization.id // empty')" || return 1
+            if [ -z "${org}" ]; then
+              echo "::error::the key belongs to no organization; set org, or write project as <org>/<project>." >&2
+              return 1
+            fi
+          fi
+          api GET "/api/v1/orgs/${org}/projects/${name}" | jq -r '.id'
+        }
+        project="$(project_id "${PROJECT}" "${ORG}")"
+        apps="$(api GET "/api/v1/projects/${project}/apps")"
         id="$(printf '%s' "${apps}" | jq -r --arg n "${APP}" '.[]? | select(.name==$n) | .id' | head -1)"
         if [ -z "${id}" ] || [ "${id}" = "null" ]; then
           echo "Creating app ${APP} in ${PROJECT}…"
-          resp="$(curl -sS "${auth[@]}" -X POST "${base}/api/v1/projects/${PROJECT}/apps" \
+          resp="$(api POST "/api/v1/projects/${project}/apps" \
             -d "$(jq -n --arg n "${APP}" --arg i "${IMAGE}" --argjson p "${PORT}" --arg ing "${INGRESS}" \
                   '{name:$n,image:$i,port:$p,ingress:$ing}')")"
         else
           echo "Deploying new image to ${APP} (${id})…"
-          resp="$(curl -sS "${auth[@]}" -X POST "${base}/api/v1/apps/${id}/deploy" \
+          resp="$(api POST "/api/v1/apps/${id}/deploy" \
             -d "$(jq -n --arg i "${IMAGE}" --arg r "${RELEASE}" \
                   '{image:$i} + (if $r == "" then {} else {release:$r} end)')")"
         fi
@@ -97,7 +141,7 @@ runs:
         id="$(printf '%s' "${resp}" | jq -r '.id')"
         status=""
         for _ in $(seq 1 600); do
-          dep="$(curl -sS "${auth[@]}" "${base}/api/v1/apps/${id}/deployments" | jq -c '.[0] // empty')"
+          dep="$(api GET "/api/v1/apps/${id}/deployments" | jq -c '.[0] // empty')"
           status="$(printf '%s' "${dep}" | jq -r '.status // empty')"
           case "${status}" in
             releasing) sleep 3 ;;

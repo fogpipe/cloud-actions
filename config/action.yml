@@ -10,8 +10,14 @@ description: >-
 
 inputs:
   project:
-    description: "Project name (or id) the app belongs to."
+    description: "The project the app belongs to: its name, `<org>/<project>`, or its id."
     required: true
+  org:
+    description: >-
+      The organization a bare project name is looked up in. Left out, it is the
+      organization the API key belongs to.
+    required: false
+    default: ""
   app:
     description: "App name."
     required: true
@@ -30,6 +36,7 @@ runs:
     - shell: bash
       env:
         FPCLOUD_PROJECT: ${{ inputs.project }}
+        FPCLOUD_ORG: ${{ inputs.org }}
         FPCLOUD_APP: ${{ inputs.app }}
         FPCLOUD_ENV: ${{ inputs.env }}
         FPCLOUD_API_URL: ${{ inputs.api-url }}
@@ -38,10 +45,47 @@ runs:
         : "${FPCLOUD_API_KEY:?auth must run first to export FPCLOUD_API_KEY}"
 
         base="${FPCLOUD_API_URL%/}"
-        auth="Authorization: Bearer ${FPCLOUD_API_KEY}"
+        auth=(-H "Authorization: Bearer ${FPCLOUD_API_KEY}" -H "Content-Type: application/json")
+        # api METHOD PATH [BODY] prints the response body, and fails the step
+        # with the API's own error on any answer outside 2xx, so a refusal is
+        # never read as an empty list.
+        api() {
+          local out code body=()
+          out="$(mktemp)"
+          if [ $# -gt 2 ]; then body=(-d "$3"); fi
+          code="$(curl -sS -o "${out}" -w '%{http_code}' "${auth[@]}" -X "$1" "${base}$2" "${body[@]}")"
+          if [ "${code}" -lt 200 ] || [ "${code}" -ge 300 ]; then
+            echo "::error::$1 $2 answered HTTP ${code}: $(jq -r '.error // .message // .' "${out}" 2>/dev/null || cat "${out}")" >&2
+            return 1
+          fi
+          cat "${out}"
+        }
+        # A project is addressed by its id. A name is looked up in one
+        # organization: the one `<org>/<name>` names, else the org input, else
+        # the organization the key belongs to.
+        project_id() {
+          local ref="$1" org="$2" name="$1"
+          if [[ "${ref}" =~ ^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$ ]]; then
+            printf '%s' "${ref}"
+            return
+          fi
+          if [[ "${ref}" == */* ]]; then
+            org="${ref%%/*}"
+            name="${ref#*/}"
+          fi
+          if [ -z "${org}" ]; then
+            org="$(api GET /api/v1/auth/me | jq -r '.organization.id // empty')" || return 1
+            if [ -z "${org}" ]; then
+              echo "::error::the key belongs to no organization; set org, or write project as <org>/<project>." >&2
+              return 1
+            fi
+          fi
+          api GET "/api/v1/orgs/${org}/projects/${name}" | jq -r '.id'
+        }
 
         # Resolve the app name -> id within the project (config is addressed by id).
-        apps="$(curl -sS -H "${auth}" "${base}/api/v1/projects/${FPCLOUD_PROJECT}/apps")"
+        project="$(project_id "${FPCLOUD_PROJECT}" "${FPCLOUD_ORG}")"
+        apps="$(api GET "/api/v1/projects/${project}/apps")"
         app_id="$(printf '%s' "${apps}" | jq -r --arg n "${FPCLOUD_APP}" 'map(select(.name==$n)) | .[0].id // empty')"
         if [ -z "${app_id}" ]; then
           echo "::error::app '${FPCLOUD_APP}' not found in project '${FPCLOUD_PROJECT}'." >&2
@@ -68,13 +112,6 @@ runs:
           exit 0
         fi
 
-        out="$(mktemp)"
-        code="$(curl -sS -o "${out}" -w '%{http_code}' -X PATCH \
-          -H "${auth}" -H "Content-Type: application/json" \
-          -d "$(jq -c '{set: .}' <<< "${entries}")" "${base}/api/v1/apps/${app_id}/config")"
-        if [ "${code}" -lt 200 ] || [ "${code}" -ge 300 ]; then
-          echo "::error::failed to apply config (HTTP ${code}): $(jq -r '.error // .' "${out}" 2>/dev/null || cat "${out}")" >&2
-          exit 1
-        fi
+        api PATCH "/api/v1/apps/${app_id}/config" "$(jq -c '{set: .}' <<< "${entries}")" >/dev/null
         jq -r '.[].key | "set \(.)"' <<< "${entries}"
         echo "Config applied to app ${FPCLOUD_APP}."
