@@ -80,6 +80,10 @@ jobs:
 run. Leave it out and the revision has no name: it still deploys, but
 `fpcloud app rollback <release>` has nothing to aim at.
 
+`project` is looked up in one organization: the one the API key belongs to,
+or the one `org` names. Write it as `<org>/<project>` to name the organization
+in place, or give the project's id.
+
 ## Deploy a static website
 
 ```yaml
